@@ -1,16 +1,18 @@
 // Chop: records takes, trims them, slices them and chops the slices into files, and looks after the samples on
 // the card. Four pages, the selection buttons between them:
 //
-//   REC    OK arms a take (or starts it, with the trigger off) and stops it; A trigger level, B monitor, C format.
-//          The take goes to /RECORD/TAKEnnn.WAV and opens on TRIM when it stops.
-//   TRIM   A start, B end, C zoom, D the format to save in. OK plays the trimmed part; F2 saves it (a name, then
-//          the file in the sample's folder, or /SAMPLES) and opens what it saved, F3 normalises it.
-//   SLICE  A cursor, B zoom, C how many even slices, D how readily transients count; VALUE moves the marker
-//          nearest the cursor. Pads play the slices (the cursor goes to the slice). OK plays the slice at the
-//          cursor; F2 adds a marker there, F3 takes the nearest away; F4 slices evenly, F5 at the transients, F6
-//          clears; F7 chops: each slice to /SAMPLES/<name>/<name>-01.WAV and on, in TRIM's format.
-//   FILES  The card's WAV files: OK opens one (or goes into a folder), LEFT goes up, RIGHT in; F2 renames what is
-//          under the cursor, F3 moves it (F3 again in the folder it goes to), F4 deletes it.
+//   REC      OK arms a take (or starts it, with the trigger off) and stops it; A trigger level, B monitor, C
+//            format, D channels (stereo, mono, left, right). The take goes to /RECORD/TAKEnnn.WAV and opens on TRIM.
+//   TRIM     A start, B end, C zoom. OK plays the trimmed part; F2 saves it as PROCESS says (a name, then the file
+//            in the sample's folder, or /SAMPLES) and opens what it saved.
+//   PROCESS  A gain (OK applies it to the trimmed part), F2 normalises it, F3 plays it; B rate, C bits and D
+//            channels are what saving and chopping write.
+//   SLICE    A cursor, B zoom, C how many even slices, D how readily transients count; VALUE moves the marker
+//            nearest the cursor. Pads play the slices (the cursor goes to the slice). OK plays the slice at the
+//            cursor; F2 adds a marker there, F3 takes the nearest away; F4 slices evenly, F5 at the transients, F6
+//            clears; F7 chops: each slice to /SAMPLES/<name>/<name>-01.WAV and on, as PROCESS says.
+//   FILES    The card's WAV files: OK opens one (or goes into a folder), LEFT goes up, RIGHT in; F2 renames what is
+//            under the cursor, F3 moves it (F3 again in the folder it goes to), F4 deletes it.
 //
 // The sample is kept in memory as float at 48 kHz (wav::Loader converts it), so editing is immediate; the card is
 // written in the background (saver.cpp), a chunk at a time. The audio context plays one voice from the sample and
@@ -40,20 +42,15 @@ constexpr int kTriggerOff = -51;               // dB: below the meters' -48 dB f
 constexpr int kPathBytes = 256;
 constexpr int kWaveY = 13, kWaveH = 60;
 
-enum Page { kRec, kTrim, kSlice, kFiles, kPages };
-const char *const kPageNames[kPages] = {"REC", "TRIM", "SLICE", "FILES"};
+enum Page { kRec, kTrim, kProcess, kSlice, kFiles, kPages };
+const char *const kPageNames[kPages] = {"REC", "TRIM", "PROCESS", "SLICE", "FILES"};
 
-struct Choice {
-    const char *name;
-    chop::SaveFormat format;
-};
-const Choice kSaveFormats[] = {
-    {"16-BIT", {enaga::wav::pcm, 16, false}},     {"24-BIT", {enaga::wav::pcm, 24, false}},
-    {"FLOAT", {enaga::wav::floating, 32, false}}, {"16 MONO", {enaga::wav::pcm, 16, true}},
-    {"24 MONO", {enaga::wav::pcm, 24, true}},
-};
-constexpr int kSaveFormatCount = sizeof kSaveFormats / sizeof kSaveFormats[0];
+const uint32_t kRates[] = {48000, 44100, 32000, 24000, 22050, 16000, 11025, 8000};
+constexpr int kRateCount = sizeof kRates / sizeof kRates[0];
+const char *const kBits[] = {"8-BIT", "16-BIT", "24-BIT", "FLOAT"};
+const char *const kChannels[] = {"STEREO", "MONO", "LEFT", "RIGHT"};
 const char *const kRecFormats[] = {"16-BIT", "24-BIT", "FLOAT"};
+constexpr int kGainMax = 48;                   // in half dB: +-24 dB
 
 // "/A/B.WAV" -> "/A"; "/B.WAV" -> "/".
 void folder_of(const char *path, char *out) {
@@ -138,6 +135,7 @@ public:
         if (!down) return;
         if (page_ == kRec) rec_key(key);
         if (page_ == kTrim) trim_key(key);
+        if (page_ == kProcess) process_key(key);
         if (page_ == kSlice) slice_key(key);
     }
 
@@ -151,13 +149,19 @@ public:
             }
             if (encoder == 1) monitor_ = uint32_t(clamp(int(monitor_) + delta * 5, 0, 100));
             if (encoder == 2 && !take_.is_open()) rec_format_ = clamp(rec_format_ + delta, 0, 2);
+            if (encoder == 3 && !take_.is_open()) rec_channels_ = clamp(rec_channels_ + delta, 0, 3);
         } else if (page_ == kFiles) {
             browser_.encoder(encoder, delta);
         } else if (ready() && page_ == kTrim) {
             if (encoder == 0) { edit_.set_start(step(edit_.start(), delta)); focus_ = edit_.start(); follow(focus_); }
             if (encoder == 1) { edit_.set_end(step(edit_.end(), delta)); focus_ = edit_.end() - 1; follow(focus_); }
             if (encoder == 2) wave_.zoom(delta, focus_);
-            if (encoder == 3) save_format_ = clamp(save_format_ + delta, 0, kSaveFormatCount - 1);
+            if (encoder <= 1) peak_known_ = false;
+        } else if (ready() && page_ == kProcess) {
+            if (encoder == 0) gain_ = clamp(gain_ + delta, -kGainMax, kGainMax);
+            if (encoder == 1) rate_ = clamp(rate_ + delta, 0, kRateCount - 1);
+            if (encoder == 2) bits_ = clamp(bits_ + delta, 0, 3);
+            if (encoder == 3) channels_ = clamp(channels_ + delta, 0, 3);
         } else if (ready() && page_ == kSlice) {
             if (encoder == 0) {
                 uint32_t to = step(cursor_, delta);
@@ -253,6 +257,7 @@ public:
         ui::status_line(canvas, kPageNames[page_], right);
         if (page_ == kRec) draw_rec(canvas);
         if (page_ == kTrim) draw_trim(canvas);
+        if (page_ == kProcess) draw_process(canvas);
         if (page_ == kSlice) draw_slice(canvas);
         if (page_ == kFiles) draw_files(canvas);
         notice_.draw(canvas);
@@ -299,6 +304,7 @@ private:
         edit_.reset(sample_.frames());
         wave_.set(sample_);
         cursor_ = focus_ = 0;
+        peak_known_ = false;
     }
 
     // ---- REC ----
@@ -306,10 +312,12 @@ private:
     void rec_key(int key) {
         if (key != ENAGA_KEY_OK) return;
         if (take_.is_open()) { finish_take(); return; }
-        static const uint16_t kBits[3] = {16, 24, 32};
+        static const uint16_t kBits[3] = {16, 24, 32};   // kRecFormats'
         enaga::wav::Format format;
         format.encoding = rec_format_ == 2 ? enaga::wav::floating : enaga::wav::pcm;
         format.bits = kBits[rec_format_];
+        format.channels = rec_channels_ == chop::stereo ? 2 : 1;
+        recording_channels_ = uint32_t(rec_channels_);
         enaga::files::make_folder("/RECORD");
         enaga::files::Info info;
         do {                                             // the first free TAKEnnn.WAV
@@ -339,11 +347,25 @@ private:
             }
             uint32_t oldest = (preroll_at_ + kPreroll - preroll_frames_) % kPreroll;
             uint32_t first = kPreroll - oldest < preroll_frames_ ? kPreroll - oldest : preroll_frames_;
-            take_.write(preroll_ + 2 * oldest, first);
-            take_.write(preroll_, preroll_frames_ - first);
+            put(preroll_ + 2 * oldest, first);
+            put(preroll_, preroll_frames_ - first);
             state_ = kRecording;
         }
-        if (state_ == kRecording) take_.write(in, frames);
+        if (state_ == kRecording) put(in, frames);
+    }
+    // In audio(): stereo frames to the take, as its channels are chosen.
+    void put(const float *in, uint32_t frames) {
+        const uint32_t channels = recording_channels_;
+        if (channels == chop::stereo) { take_.write(in, frames); return; }
+        float one[ENAGA_BLOCK_FRAMES];
+        for (uint32_t done = 0; done < frames;) {
+            uint32_t n = frames - done < ENAGA_BLOCK_FRAMES ? frames - done : ENAGA_BLOCK_FRAMES;
+            const float *p = in + 2 * done;
+            for (uint32_t i = 0; i < n; i++)
+                one[i] = channels == chop::mono ? 0.5f * (p[2 * i] + p[2 * i + 1]) : p[2 * i + (channels == chop::right)];
+            take_.write(one, n);
+            done += n;
+        }
     }
 
     void finish_take() {
@@ -378,7 +400,8 @@ private:
         Line b("B MONITOR ");
         if (monitor_) b.number(int(monitor_)).add('%'); else b.add("OFF");
         canvas.text(0, 82, b, 10);
-        canvas.text(0, 92, Line("C ").add(kRecFormats[rec_format_]), take_.is_open() ? 5 : 10);
+        canvas.text(0, 92, Line("C ").add(kRecFormats[rec_format_]).add("  D ").add(kChannels[rec_channels_]),
+                    take_.is_open() ? 5 : 10);
         if (take_.frames_lost()) canvas.text(0, 102, Line("LOST ").number(int(take_.frames_lost())).add(" FRAMES"));
         ui::hint_line(canvas, state_ == kArmed ? "WAITING  OK: STOP" : take_.is_open() ? "OK: STOP" : "OK: REC");
     }
@@ -395,13 +418,6 @@ private:
             stem(path_[0] ? base_of(path_) : "SAMPLE", name, sizeof name);
             asking_ = kSaveAs;
             entry_.open("SAVE THE TRIM AS", name);
-        }
-        if (key == ENAGA_KEY_F3) {
-            float p = chop::peak(frames(), edit_.start(), edit_.end());
-            if (p <= 0.0f) { notice_.show("SILENT"); return; }
-            chop::scale(sample_.data(), int(sample_.channels()), edit_.start(), edit_.end(), 0.989f / p);   // -0.1 dB
-            wave_.refresh();
-            notice_.show("NORMALISED");
         }
     }
 
@@ -459,12 +475,84 @@ private:
         add_time(a, edit_.start());
         add_time(b, edit_.end());
         add_time(len, edit_.end() - edit_.start());
-        len.add(" D ").add(kSaveFormats[save_format_].name);
         canvas.text(0, 78, a, 10);
         canvas.text(0, 88, b, 10);
-        canvas.text(0, 98, len, 10);
+        canvas.text(0, 98, len, 8);
         ui::hint_line(canvas, "C:ZOOM OK:PLAY", 1);
-        ui::hint_line(canvas, "F2:SAVE F3:NORMALISE");
+        ui::hint_line(canvas, "F2:SAVE (AS PROCESS)");
+    }
+
+    // ---- PROCESS ----
+
+    // Gain and normalising change the trimmed part in memory; the rate, bits and channels are how saving and
+    // chopping write it.
+    void process_key(int key) {
+        if (!ready()) return;
+        if (key == ENAGA_KEY_OK) {
+            if (!gain_) return;
+            chop::scale(sample_.data(), int(sample_.channels()), edit_.start(), edit_.end(), gain());
+            Line done;
+            add_gain(done);
+            notice_.show(done);
+            gain_ = 0;
+            changed();
+        }
+        if (key == ENAGA_KEY_F2) {
+            float p = trim_peak();
+            if (p <= 0.0f) { notice_.show("SILENT"); return; }
+            chop::scale(sample_.data(), int(sample_.channels()), edit_.start(), edit_.end(), 0.989f / p);   // -0.1 dB
+            notice_.show("NORMALISED");
+            changed();
+        }
+        if (key == ENAGA_KEY_F3) { if (voice_on_) silence(); else play(edit_.start(), edit_.end()); }
+    }
+    float gain() const { return enaga::dsp::db_to_gain(0.5f * float(gain_)); }
+    void changed() {
+        wave_.refresh();
+        peak_known_ = false;
+    }
+    // The trim's peak, found again after an edit.
+    float trim_peak() {
+        if (!peak_known_) peak_ = chop::peak(frames(), edit_.start(), edit_.end());
+        peak_known_ = true;
+        return peak_;
+    }
+    chop::SaveFormat save_format() const {
+        chop::SaveFormat f;
+        f.encoding = bits_ == 3 ? enaga::wav::floating : enaga::wav::pcm;
+        f.bits = uint16_t(bits_ == 0 ? 8 : bits_ == 1 ? 16 : bits_ == 2 ? 24 : 32);
+        f.channels = chop::Channels(channels_);
+        f.rate = kRates[rate_];
+        return f;
+    }
+
+    void draw_process(enaga::Canvas &canvas) {
+        draw_wave(canvas, false);
+        if (!ready()) return;
+        Line a("A GAIN ");
+        add_gain(a);
+        canvas.text(0, 78, a, 10);
+        float p = trim_peak();
+        Line peak("PEAK ");
+        add_db(peak, p);
+        if (gain_) { peak.add(" THEN "); add_db(peak, p * gain()); }
+        canvas.text(0, 88, peak, p * gain() > 1.0f ? 15 : 8);
+        canvas.text(0, 98, Line("B ").number(int(kRates[rate_])).add(" HZ  C ").add(kBits[bits_]), 10);
+        canvas.text(0, 108, Line("D ").add(kChannels[channels_]), 10);
+        ui::text_right(canvas, 108, "F3:PLAY", 6);
+        ui::hint_line(canvas, "OK:GAIN F2:NORMALISE");
+    }
+    // The gain: "+1.5 DB", "-6.0 DB".
+    void add_gain(Line &line) const {
+        int g = gain_ < 0 ? -gain_ : gain_;
+        line.add(gain_ > 0 ? "+" : gain_ < 0 ? "-" : "").number(g / 2).add(g & 1 ? ".5" : ".0").add(" DB");
+    }
+    // A level in dB, a tenth at a time: "-3.1", "+0.4", "-INF".
+    static void add_db(Line &line, float level) {
+        if (level <= 0.00001f) { line.add("-INF"); return; }
+        int tenths = int(enaga::dsp::gain_to_db(level) * 10.0f + (level >= 1.0f ? 0.5f : -0.5f));
+        int t = tenths < 0 ? -tenths : tenths;
+        line.add(tenths < 0 ? "-" : "+").number(t / 10).add('.').number(t % 10);
     }
 
     // ---- SLICE ----
@@ -646,7 +734,7 @@ private:
         join(temporary_, folder, "CHOP.TMP");
         enaga::files::remove(temporary_);
         saving_ = kSaveAs;
-        saver_.add(temporary_, frames(), edit_.start(), edit_.end(), kSaveFormats[save_format_].format);
+        saver_.add(temporary_, frames(), edit_.start(), edit_.end(), save_format());
         saver_.start();
     }
 
@@ -662,7 +750,7 @@ private:
             Line n("-");
             n.number(i + 1, 2, '0').add(".WAV");
             append(path, n);
-            saver_.add(path, frames(), first, last, kSaveFormats[save_format_].format);
+            saver_.add(path, frames(), first, last, save_format());
         }
         saving_ = kChopAs;
         chopped_ = edit_.slices();
@@ -693,7 +781,10 @@ private:
     ui::Waveform wave_;
     char path_[kPathBytes] = {}, open_next_[kPathBytes] = {};
     uint32_t cursor_ = 0, focus_ = 0;
-    int even_ = 8, sensitivity_ = 5, save_format_ = 1, chopped_ = 0;
+    int even_ = 8, sensitivity_ = 5, chopped_ = 0;
+    int gain_ = 0, rate_ = 0, bits_ = 2, channels_ = chop::stereo;   // PROCESS's knobs (gain in half dB)
+    float peak_ = 0.0f;
+    bool peak_known_ = false;
     int page_ = kRec;
 
     // The card.
@@ -709,7 +800,7 @@ private:
     uint8_t *ring_ = nullptr;
     char take_path_[kPathBytes] = {};
     uint32_t take_number_ = 1;
-    int rec_format_ = 1;
+    int rec_format_ = 1, rec_channels_ = chop::stereo;
     int threshold_ = kTriggerOff;
     float trigger_ = 0.0f;
     float preroll_[2 * kPreroll] = {};                 // audio's own
@@ -717,7 +808,7 @@ private:
 
     // Written by the main context, read by audio.
     volatile State state_ = kIdle;
-    volatile uint32_t monitor_ = 0, preroll_frames_ = 0;
+    volatile uint32_t monitor_ = 0, preroll_frames_ = 0, recording_channels_ = chop::stereo;
     volatile uint32_t play_first_ = 0, play_last_ = 0, asked_ = 0;
     // Written by audio, read by the main context.
     volatile uint32_t heard_ = 0, playhead_ = 0;

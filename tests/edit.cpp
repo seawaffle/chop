@@ -121,7 +121,7 @@ void saving(Checks &c) {
     chop::Saver s;
     chop::SaveFormat stereo24;
     c.check("queued", s.add("/SAMPLES/A.WAV", f, 100, 9100, stereo24));
-    chop::SaveFormat mono16{enaga::wav::pcm, 16, true};
+    chop::SaveFormat mono16{enaga::wav::pcm, 16, chop::mono};
     c.check("queued 2", s.add("/SAMPLES/B.WAV", f, 0, 10, mono16));
     c.check("started", s.start() == ENAGA_FILE_OK && s.busy());
     run_files();
@@ -138,6 +138,35 @@ void saving(Checks &c) {
     c.check("not allowed", s.add("/ENAGA/APPS/X.WAV", f, 0, 10, mono16) && s.start() == ENAGA_FILE_OK);
     run_files();
     c.check("denied", s.take_finished() && s.result() == ENAGA_FILE_DENIED && !s.busy());
+
+    // Channels, 8-bit, and a lower rate.
+    chop::SaveFormat right8{enaga::wav::pcm, 8, chop::right};
+    chop::SaveFormat left22{enaga::wav::floating, 32, chop::left, 22050};
+    const uint32_t long_frames = 48000;   // a second of a 1 kHz sine on the left, silence on the right
+    std::vector<float> tone(long_frames * 2);
+    for (uint32_t i = 0; i < long_frames; i++) { tone[2 * i] = 0.5f * std::sin(6.2831853f * 1000.0f * float(i) / 48000.0f); tone[2 * i + 1] = 0.0f; }
+    chop::Frames t{tone.data(), long_frames, 2};
+    s.add("/SAMPLES/R8.WAV", f, 0, 10, right8);
+    s.add("/SAMPLES/L22.WAV", t, 0, long_frames, left22);
+    std::vector<float> one = {0.5f, -0.5f, 0.25f};
+    chop::Frames m{one.data(), 3, 1};
+    s.add("/SAMPLES/M.WAV", m, 0, 3, stereo24);
+    s.start();
+    run_files();
+    c.check("formats written", s.take_finished() && s.result() == ENAGA_FILE_OK);
+    auto r8 = read_back(c, "/SAMPLES/R8.WAV", w);
+    c.check("8-bit right", w.bits == 8 && w.channels == 1 && r8.size() == 10);
+    if (r8.size() == 10) c.near("the right channel", r8[3], -0.25, 1.0 / 128);
+    auto l22 = read_back(c, "/SAMPLES/L22.WAV", w);
+    c.check("22.05 kHz", w.rate == 22050 && w.channels == 1 && l22.size() == chop::frames_at(long_frames, 22050) &&
+                             l22.size() == 22050);
+    if (l22.size() == 22050) {
+        Buffer middle(l22.begin() + 2000, l22.end() - 2000);
+        c.near("the tone's level", peak(middle), 0.5, 0.01);
+        c.near("the tone's pitch", frequency(middle) * 22050.0 / 48000.0, 1000.0, 5.0);
+    }
+    auto mm = read_back(c, "/SAMPLES/M.WAV", w);
+    c.check("mono stays mono", w.channels == 1 && mm.size() == 3);
 
     s.add("/SAMPLES/C.WAV", f, 0, frames, stereo24);
     s.start();
