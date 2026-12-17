@@ -327,11 +327,15 @@ private:
         recording_channels_ = uint32_t(rec_channels_);
         enaga::files::make_folder("/RECORD");
         enaga::files::Info info;
-        do {                                             // the first free TAKEnnn.WAV
+        bool free = false;
+        if (take_number_ > 999) take_number_ = 1;        // all used last time: look again, some may be gone
+        while (!free && take_number_ <= 999) {           // the first free TAKEnnn.WAV; never one that's there
             Line name("TAKE");
             name.number(int(take_number_++), 3, '0').add(".WAV");
             join(take_path_, "/RECORD", name);
-        } while (take_number_ <= 999 && enaga::files::info(take_path_, info) == ENAGA_FILE_OK);
+            free = enaga::files::info(take_path_, info) != ENAGA_FILE_OK;
+        }
+        if (!free) { notice_.show("ALL 999 TAKES USED"); return; }
         int32_t r = take_.create(take_path_, format, ring_, kRingBytes);
         if (r != ENAGA_FILE_OK) { notice_.show(enaga::files::error_name(r)); return; }
         preroll_frames_ = 0;
