@@ -6,7 +6,8 @@
 //   TRIM     A start, B end, C zoom. OK plays the trimmed part; F2 saves it as PROCESS says (a name, then the file
 //            in the sample's folder, or /SAMPLES) and opens what it saved.
 //   PROCESS  A gain (OK applies it to the trimmed part), F2 normalises it, F3 plays it; B rate, C bits and D
-//            channels are what saving and chopping write.
+//            channels are what saving and chopping write. Played here, the sample is heard as it would be saved,
+//            the gain not yet applied included (preview.cpp).
 //   SLICE    A cursor, B zoom, C how many even slices, D how readily transients count; VALUE moves the marker
 //            nearest the cursor. Pads play the slices (the cursor goes to the slice). OK plays the slice at the
 //            cursor; F2 adds a marker there, F3 takes the nearest away; F4 slices evenly, F5 at the transients, F6
@@ -27,6 +28,7 @@
 #include <cstdint>
 
 #include "edit.hpp"
+#include "preview.hpp"
 #include "saver.hpp"
 
 namespace {
@@ -209,6 +211,9 @@ public:
             if (r < 0) { notice_.show(enaga::files::error_name(r)); path_[0] = 0; }
         }
         if (saver_.take_finished()) saved();
+        // On PROCESS the voice is heard as it would be saved (a new rate's filters may wait a pass).
+        if (page_ == kProcess && sample_.frames()) preview_.set(save_format(), gain());
+        previewing_ = page_ == kProcess;
     }
 
     void audio(const float *in, float *out, uint32_t frames) override {
@@ -225,6 +230,7 @@ public:
 
         if (asked_ != heard_) {                           // the main context asked for the voice to start or stop
             if (play_last_ > play_first_) voice_.start(sample_, play_first_, play_last_); else voice_.stop();
+            preview_.restart();
             heard_ = asked_;
         }
         if (voice_.active()) {
@@ -233,6 +239,7 @@ public:
                 int n = int(frames - done < ENAGA_BLOCK_FRAMES ? frames - done : ENAGA_BLOCK_FRAMES);
                 for (int i = 0; i < n; i++) left[i] = right[i] = 0.0f;
                 voice_.render_add(left, right, n, 1.0f, 1.0f, 1.0f);
+                if (previewing_) preview_.process(left, right, n);
                 for (int i = 0; i < n; i++) {
                     out[2 * (done + uint32_t(i))] += left[i];
                     out[2 * (done + uint32_t(i)) + 1] += right[i];
@@ -814,7 +821,9 @@ private:
     volatile uint32_t heard_ = 0, playhead_ = 0;
     volatile bool voice_on_ = false;
     volatile float block_peak_[2] = {0.0f, 0.0f};
+    volatile bool previewing_ = false;
     enaga::dsp::SamplePlayer voice_;                   // audio's own
+    chop::Preview preview_;                            // set by the main context, run by audio (preview.hpp)
     // Main context only.
     float level_[2] = {}, hold_[2] = {};
     uint32_t hold_since_[2] = {};

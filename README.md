@@ -38,6 +38,11 @@ another rate is converted when it opens, and a lower rate on PROCESS is converte
 On PROCESS, the peak line shows the trimmed part's current peak and, with a gain set, the peak after applying
 it. That figure turns bright if the result would clip. Normalise brings the peak to -0.1 dB.
 
+Whatever plays while PROCESS is showing (F3, or a pad) is heard as it would be saved: with the gain not yet
+applied, the channels chosen, the bits rounded, and at a lower rate converted down and back up. The knobs change
+it as it plays. At a lower rate this adds a few milliseconds of delay: 2.7 ms at 44.1 kHz, 6 ms at 8 kHz. Other
+pages play the sample as it is in memory.
+
 Apps may write only in `/SAMPLES`, `/RECORD` and their own data folder. Renaming, moving or deleting anything
 elsewhere shows DENIED.
 
@@ -45,8 +50,6 @@ elsewhere shows DENIED.
 
 - The sample is kept in memory as 32-bit float, so a long file may show NO MEMORY.
 - There are 16 slices at most, one for each pad.
-- Playback is always at full quality. A lower rate or fewer bits are heard once saved, because the saved file opens
-  in their place.
 - Names are up to 16 characters: A to Z, 0 to 9, space and `- + . # !`.
 - Browsing the whole card (LEFT up past `/SAMPLES`, RIGHT into folders) needs an Enaga SDK newer than 1.0.0. Built
   with 1.0.0, the browser stays inside `/SAMPLES`.
