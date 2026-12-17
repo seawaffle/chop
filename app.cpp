@@ -1,0 +1,732 @@
+// Chop: records takes, trims them, slices them and chops the slices into files, and looks after the samples on
+// the card. Four pages, the selection buttons between them:
+//
+//   REC    OK arms a take (or starts it, with the trigger off) and stops it; A trigger level, B monitor, C format.
+//          The take goes to /RECORD/TAKEnnn.WAV and opens on TRIM when it stops.
+//   TRIM   A start, B end, C zoom, D the format to save in. OK plays the trimmed part; F2 saves it (a name, then
+//          the file in the sample's folder, or /SAMPLES) and opens what it saved, F3 normalises it.
+//   SLICE  A cursor, B zoom, C how many even slices, D how readily transients count; VALUE moves the marker
+//          nearest the cursor. Pads play the slices (the cursor goes to the slice). OK plays the slice at the
+//          cursor; F2 adds a marker there, F3 takes the nearest away; F4 slices evenly, F5 at the transients, F6
+//          clears; F7 chops: each slice to /SAMPLES/<name>/<name>-01.WAV and on, in TRIM's format.
+//   FILES  The card's WAV files: OK opens one (or goes into a folder), LEFT goes up, RIGHT in; F2 renames what is
+//          under the cursor, F3 moves it (F3 again in the folder it goes to), F4 deletes it.
+//
+// The sample is kept in memory as float at 48 kHz (wav::Loader converts it), so editing is immediate; the card is
+// written in the background (saver.cpp), a chunk at a time. The audio context plays one voice from the sample and
+// records; the main context asks it to start or stop the voice through the words at the end, and opens another
+// sample only once the audio has let go of the one before.
+#include <enaga/app.hpp>
+#include <enaga/dsp.hpp>
+#include <enaga/files.hpp>
+#include <enaga/ui.hpp>
+#include <enaga/wav.hpp>
+
+#include <cstdint>
+
+#include "edit.hpp"
+#include "saver.hpp"
+
+namespace {
+
+using enaga::ui::Action;
+using enaga::ui::Line;
+namespace ui = enaga::ui;
+
+constexpr uint32_t kRate = ENAGA_SAMPLE_RATE;
+constexpr uint32_t kRingBytes = 1u << 18;      // the recording's ring: 0.9 s of 24-bit stereo
+constexpr uint32_t kPreroll = 2048;            // frames kept from before the trigger: 43 ms
+constexpr int kTriggerOff = -51;               // dB: below the meters' -48 dB floor
+constexpr int kPathBytes = 256;
+constexpr int kWaveY = 13, kWaveH = 60;
+
+enum Page { kRec, kTrim, kSlice, kFiles, kPages };
+const char *const kPageNames[kPages] = {"REC", "TRIM", "SLICE", "FILES"};
+
+struct Choice {
+    const char *name;
+    chop::SaveFormat format;
+};
+const Choice kSaveFormats[] = {
+    {"16-BIT", {enaga::wav::pcm, 16, false}},     {"24-BIT", {enaga::wav::pcm, 24, false}},
+    {"FLOAT", {enaga::wav::floating, 32, false}}, {"16 MONO", {enaga::wav::pcm, 16, true}},
+    {"24 MONO", {enaga::wav::pcm, 24, true}},
+};
+constexpr int kSaveFormatCount = sizeof kSaveFormats / sizeof kSaveFormats[0];
+const char *const kRecFormats[] = {"16-BIT", "24-BIT", "FLOAT"};
+
+// "/A/B.WAV" -> "/A"; "/B.WAV" -> "/".
+void folder_of(const char *path, char *out) {
+    int slash = 0;
+    for (int i = 0; path[i]; i++) if (path[i] == '/') slash = i;
+    ui::detail::copy(out, slash ? slash + 1 : 2, path);
+}
+const char *base_of(const char *path) {
+    const char *b = path;
+    for (const char *p = path; *p; p++) if (*p == '/') b = p + 1;
+    return b;
+}
+// The name without its extension, as TextEntry takes it.
+void stem(const char *name, char *out, int size) {
+    ui::detail::copy(out, size, name);
+    for (int i = ui::detail::length(out) - 1; i > 0; i--)
+        if (out[i] == '.') { out[i] = 0; break; }
+}
+bool same(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+// True if path is folder or inside it.
+bool within(const char *path, const char *folder) {
+    while (*folder && *path == *folder) { path++; folder++; }
+    return !*folder && (*path == 0 || *path == '/');
+}
+void append(char *out, const char *more) {
+    int n = ui::detail::length(out);
+    for (const char *p = more; *p && n < kPathBytes - 1; p++) out[n++] = *p;
+    out[n] = 0;
+}
+void join(char *out, const char *folder, const char *name) {
+    ui::detail::copy(out, kPathBytes, folder);
+    int n = ui::detail::length(out);
+    if (n == 0 || out[n - 1] != '/') append(out, "/");
+    append(out, name);
+}
+// "M:SS.mmm" for a frame count.
+void add_time(Line &line, uint32_t frames) {
+    uint32_t ms = uint32_t(uint64_t(frames) * 1000 / kRate);
+    line.number(int(ms / 60000)).add(':').number(int(ms / 1000 % 60), 2, '0').add('.').number(int(ms % 1000), 3, '0');
+}
+int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+}  // namespace
+
+class Chop : public enaga::App {
+public:
+    bool init() override {
+        ring_ = new uint8_t[kRingBytes];
+        browser_.open("/SAMPLES", ".WAV");
+        return true;
+    }
+
+    void stop() override {
+        finish_take();
+        saver_.cancel();
+    }
+
+    // ---- events ----
+
+    void on_key(int key, bool down) override {
+        if (dialog_.active()) {
+            Action a = dialog_.key(key, down);
+            if (a == Action::yes) answered();
+            if (a == Action::yes || a == Action::no) asking_ = kNothing;
+            return;
+        }
+        if (entry_.active()) {
+            Action a = entry_.key(key, down);
+            if (a == Action::chosen) named();
+            if (a == Action::no) asking_ = kNothing;
+            return;
+        }
+        if (down && (key == ENAGA_KEY_SELECT_LEFT || key == ENAGA_KEY_SELECT_RIGHT)) {
+            page_ = (page_ + (key == ENAGA_KEY_SELECT_RIGHT ? 1 : kPages - 1)) % kPages;
+            if (cursor_ < edit_.start() || cursor_ >= edit_.end()) cursor_ = edit_.start();   // the trim moved
+            return;
+        }
+        if (page_ == kFiles) return files_key(key, down);
+        if (!down) return;
+        if (page_ == kRec) rec_key(key);
+        if (page_ == kTrim) trim_key(key);
+        if (page_ == kSlice) slice_key(key);
+    }
+
+    void on_encoder(int encoder, int delta) override {
+        if (dialog_.active()) return;
+        if (entry_.active()) { entry_.encoder(encoder, delta); return; }
+        if (page_ == kRec) {
+            if (encoder == 0) {
+                threshold_ = clamp(threshold_ + delta * 3, kTriggerOff, 0);
+                trigger_ = enaga::dsp::db_to_gain(float(threshold_));
+            }
+            if (encoder == 1) monitor_ = uint32_t(clamp(int(monitor_) + delta * 5, 0, 100));
+            if (encoder == 2 && !take_.is_open()) rec_format_ = clamp(rec_format_ + delta, 0, 2);
+        } else if (page_ == kFiles) {
+            browser_.encoder(encoder, delta);
+        } else if (ready() && page_ == kTrim) {
+            if (encoder == 0) { edit_.set_start(step(edit_.start(), delta)); focus_ = edit_.start(); follow(focus_); }
+            if (encoder == 1) { edit_.set_end(step(edit_.end(), delta)); focus_ = edit_.end() - 1; follow(focus_); }
+            if (encoder == 2) wave_.zoom(delta, focus_);
+            if (encoder == 3) save_format_ = clamp(save_format_ + delta, 0, kSaveFormatCount - 1);
+        } else if (ready() && page_ == kSlice) {
+            if (encoder == 0) {
+                uint32_t to = step(cursor_, delta);
+                cursor_ = to < edit_.start() ? edit_.start() : to >= edit_.end() ? edit_.end() - 1 : to;
+                follow(cursor_);
+            }
+            if (encoder == 1) wave_.zoom(delta, cursor_);
+            if (encoder == 2) even_ = clamp(even_ + delta, 2, chop::max_slices);
+            if (encoder == 3) sensitivity_ = clamp(sensitivity_ + delta, 1, 10);
+            if (encoder == 4) {
+                int i = edit_.nearest(cursor_);
+                if (i >= 0) { cursor_ = edit_.move(i, step(edit_.marker(i), delta)); follow(cursor_); }
+            }
+        }
+    }
+
+    void on_pad_press(int pad, int) override {
+        if (!ready() || pad >= edit_.slices()) return;
+        uint32_t first, last;
+        edit_.slice(pad, first, last);
+        if (page_ == kSlice) { cursor_ = first; follow(cursor_); }
+        play(first, last);
+    }
+
+    // ---- the main loop ----
+
+    void update(uint32_t ms) override {
+        for (int c = 0; c < 2; c++) {                     // each block's peak, held for a second as a mark
+            float level = block_peak_[c];
+            level_[c] = level;
+            if (level >= hold_[c] || ms - hold_since_[c] > 1000) { hold_[c] = level; hold_since_[c] = ms; }
+        }
+        if (take_.is_open() && take_.status().state < 0) {   // the card filled up or failed: keep what there is
+            int32_t error = take_.status().state;
+            finish_take();
+            notice_.show(enaga::files::error_name(error));
+        }
+        // A sample to open, once the audio has let go of the one before.
+        if (open_next_[0] && !loader_.busy() && !saver_.busy() && heard_ == asked_ && !voice_on_) {
+            ui::detail::copy(path_, kPathBytes, open_next_);
+            open_next_[0] = 0;
+            wave_.set(nullptr, 0);
+            edit_.reset(0);
+            int32_t r = loader_.load<&Chop::loaded>(path_, sample_, this);
+            if (r < 0) { notice_.show(enaga::files::error_name(r)); path_[0] = 0; }
+        }
+        if (saver_.take_finished()) saved();
+    }
+
+    void audio(const float *in, float *out, uint32_t frames) override {
+        float peak[2] = {0.0f, 0.0f};
+        const float monitor = float(monitor_) * 0.01f;
+        for (uint32_t i = 0; i < 2 * frames; i++) {
+            float a = in[i] < 0.0f ? -in[i] : in[i];
+            if (a > peak[i & 1]) peak[i & 1] = a;
+            out[i] = in[i] * monitor;
+        }
+        block_peak_[0] = peak[0];
+        block_peak_[1] = peak[1];
+        record(in, frames, peak[0] > peak[1] ? peak[0] : peak[1]);
+
+        if (asked_ != heard_) {                           // the main context asked for the voice to start or stop
+            if (play_last_ > play_first_) voice_.start(sample_, play_first_, play_last_); else voice_.stop();
+            heard_ = asked_;
+        }
+        if (voice_.active()) {
+            float left[ENAGA_BLOCK_FRAMES], right[ENAGA_BLOCK_FRAMES];
+            for (uint32_t done = 0; done < frames;) {
+                int n = int(frames - done < ENAGA_BLOCK_FRAMES ? frames - done : ENAGA_BLOCK_FRAMES);
+                for (int i = 0; i < n; i++) left[i] = right[i] = 0.0f;
+                voice_.render_add(left, right, n, 1.0f, 1.0f, 1.0f);
+                for (int i = 0; i < n; i++) {
+                    out[2 * (done + uint32_t(i))] += left[i];
+                    out[2 * (done + uint32_t(i)) + 1] += right[i];
+                }
+                done += uint32_t(n);
+            }
+            playhead_ = uint32_t(voice_.position());
+        }
+        voice_on_ = voice_.active();
+    }
+
+    // ---- the screen ----
+
+    void draw(enaga::Canvas &canvas) override {
+        canvas.clear();
+        if (entry_.active()) { entry_.draw(canvas); return; }
+        Line right;
+        if (take_.is_open()) right.add(state_ == kRecording ? "REC" : "ARMED");
+        else if (loader_.busy()) right.add("LOADING");
+        else if (saver_.busy()) right.add("SAVING ").number(int(saver_.progress() * 100.0f)).add('%');
+        else if (path_[0]) right.add(base_of(path_));
+        ui::status_line(canvas, kPageNames[page_], right);
+        if (page_ == kRec) draw_rec(canvas);
+        if (page_ == kTrim) draw_trim(canvas);
+        if (page_ == kSlice) draw_slice(canvas);
+        if (page_ == kFiles) draw_files(canvas);
+        notice_.draw(canvas);
+        dialog_.draw(canvas);
+    }
+
+private:
+    enum State { kIdle, kArmed, kRecording };
+    enum Asking { kNothing, kSaveAs, kChopAs, kRename, kReplaceSave, kReplaceChop, kDelete };
+
+    bool ready() const { return !loader_.busy() && !saver_.busy() && sample_.frames() && !open_next_[0]; }
+    chop::Frames frames() const { return {sample_.data(), sample_.frames(), int(sample_.channels())}; }
+
+    // A frame moved by `delta` of the view's columns (a frame at least), kept in the sample.
+    uint32_t step(uint32_t at, int delta) const {
+        int64_t per = wave_.count() / ui::Waveform::max_width;
+        int64_t to = int64_t(at) + int64_t(delta) * (per ? per : 1);
+        int64_t last = int64_t(sample_.frames());
+        return uint32_t(to < 0 ? 0 : to > last ? last : to);
+    }
+    // Scrolls the view to show `at`.
+    void follow(uint32_t at) {
+        if (at < wave_.first()) wave_.show(at, wave_.count());
+        else if (at >= wave_.first() + wave_.count()) wave_.show(at - wave_.count() + 1, wave_.count());
+    }
+
+    void play(uint32_t first, uint32_t last) {
+        play_first_ = first;
+        play_last_ = last;
+        asked_ = asked_ + 1;                             // last: audio() acts on it from here
+    }
+    void silence() { play(0, 0); }
+
+    void open(const char *path) {
+        silence();
+        ui::detail::copy(open_next_, kPathBytes, path);   // update() opens it once the voice has stopped
+    }
+    void loaded(int32_t result) {
+        if (result <= 0) {
+            notice_.show(result < 0 ? enaga::files::error_name(result) : "EMPTY");
+            path_[0] = 0;
+            return;
+        }
+        edit_.reset(sample_.frames());
+        wave_.set(sample_);
+        cursor_ = focus_ = 0;
+    }
+
+    // ---- REC ----
+
+    void rec_key(int key) {
+        if (key != ENAGA_KEY_OK) return;
+        if (take_.is_open()) { finish_take(); return; }
+        static const uint16_t kBits[3] = {16, 24, 32};
+        enaga::wav::Format format;
+        format.encoding = rec_format_ == 2 ? enaga::wav::floating : enaga::wav::pcm;
+        format.bits = kBits[rec_format_];
+        enaga::files::make_folder("/RECORD");
+        enaga::files::Info info;
+        do {                                             // the first free TAKEnnn.WAV
+            Line name("TAKE");
+            name.number(int(take_number_++), 3, '0').add(".WAV");
+            join(take_path_, "/RECORD", name);
+        } while (take_number_ <= 999 && enaga::files::info(take_path_, info) == ENAGA_FILE_OK);
+        int32_t r = take_.create(take_path_, format, ring_, kRingBytes);
+        if (r != ENAGA_FILE_OK) { notice_.show(enaga::files::error_name(r)); return; }
+        preroll_frames_ = 0;
+        state_ = threshold_ <= kTriggerOff ? kRecording : kArmed;   // last: audio() starts from here
+        enaga::system::set_busy(true);
+    }
+
+    // In audio(): armed, it keeps the last kPreroll frames until the input reaches the trigger, then writes them
+    // and carries on.
+    void record(const float *in, uint32_t frames, float peak) {
+        if (state_ == kArmed) {
+            if (peak < trigger_) {
+                for (uint32_t i = 0; i < frames; i++) {
+                    preroll_[2 * preroll_at_] = in[2 * i];
+                    preroll_[2 * preroll_at_ + 1] = in[2 * i + 1];
+                    preroll_at_ = (preroll_at_ + 1) % kPreroll;
+                }
+                preroll_frames_ = preroll_frames_ + frames > kPreroll ? kPreroll : preroll_frames_ + frames;
+                return;
+            }
+            uint32_t oldest = (preroll_at_ + kPreroll - preroll_frames_) % kPreroll;
+            uint32_t first = kPreroll - oldest < preroll_frames_ ? kPreroll - oldest : preroll_frames_;
+            take_.write(preroll_ + 2 * oldest, first);
+            take_.write(preroll_, preroll_frames_ - first);
+            state_ = kRecording;
+        }
+        if (state_ == kRecording) take_.write(in, frames);
+    }
+
+    void finish_take() {
+        if (!take_.is_open()) return;
+        bool any = state_ == kRecording;
+        state_ = kIdle;                                  // first: audio() stops writing
+        int32_t r = take_.close();
+        enaga::system::set_busy(false);
+        if (r != ENAGA_FILE_OK) { notice_.show(enaga::files::error_name(r)); return; }
+        if (!any) { enaga::files::remove(take_path_); take_number_--; notice_.show("NOTHING RECORDED"); return; }
+        notice_.show("SAVED");
+        open(take_path_);
+        page_ = kTrim;
+    }
+
+    void draw_rec(enaga::Canvas &canvas) {
+        canvas.text(0, 16, take_.is_open() ? base_of(take_path_) : "OK: RECORD A TAKE", take_.is_open() ? 15 : 10);
+        Line time;
+        add_time(time, take_.frames());
+        canvas.text(0, 28, time, state_ == kRecording ? 15 : 8);
+        for (int c = 0; c < 2; c++) {
+            canvas.text(0, 44 + 10 * c, c ? "R" : "L", 10);
+            ui::meter(canvas, 10, 45 + 10 * c, 118, 5, ui::meter_db(level_[c]), ui::meter_db(hold_[c]));
+        }
+        if (threshold_ > kTriggerOff) {                  // the trigger's place on the meters
+            int x = 10 + ui::detail::fraction(ui::meter_db(trigger_), 118);
+            canvas.rect(x, 42, 1, 19, 15);
+        }
+        Line a("A TRIGGER ");
+        if (threshold_ <= kTriggerOff) a.add("OFF"); else a.number(threshold_).add(" DB");
+        canvas.text(0, 72, a, 10);
+        Line b("B MONITOR ");
+        if (monitor_) b.number(int(monitor_)).add('%'); else b.add("OFF");
+        canvas.text(0, 82, b, 10);
+        canvas.text(0, 92, Line("C ").add(kRecFormats[rec_format_]), take_.is_open() ? 5 : 10);
+        if (take_.frames_lost()) canvas.text(0, 102, Line("LOST ").number(int(take_.frames_lost())).add(" FRAMES"));
+        ui::hint_line(canvas, state_ == kArmed ? "WAITING  OK: STOP" : take_.is_open() ? "OK: STOP" : "OK: REC");
+    }
+
+    // ---- TRIM ----
+
+    void trim_key(int key) {
+        if (!ready()) return;
+        if (key == ENAGA_KEY_OK) {
+            if (voice_on_) silence(); else play(edit_.start(), edit_.end());
+        }
+        if (key == ENAGA_KEY_F2) {
+            char name[ui::TextEntry::max_chars + 1];
+            stem(path_[0] ? base_of(path_) : "SAMPLE", name, sizeof name);
+            asking_ = kSaveAs;
+            entry_.open("SAVE THE TRIM AS", name);
+        }
+        if (key == ENAGA_KEY_F3) {
+            float p = chop::peak(frames(), edit_.start(), edit_.end());
+            if (p <= 0.0f) { notice_.show("SILENT"); return; }
+            chop::scale(sample_.data(), int(sample_.channels()), edit_.start(), edit_.end(), 0.989f / p);   // -0.1 dB
+            wave_.refresh();
+            notice_.show("NORMALISED");
+        }
+    }
+
+    void draw_wave(enaga::Canvas &canvas, bool slices) {
+        if (!sample_.frames() || loader_.busy() || open_next_[0]) {
+            if (loader_.busy() || open_next_[0]) {
+                canvas.text(0, kWaveY + 20, "LOADING", 8);
+                ui::bar(canvas, 0, kWaveY + 32, ui::screen_width, 2, int(loader_.progress() * 1000.0f), 0, 1000);
+            } else {
+                canvas.text(0, kWaveY + 20, "NO SAMPLE: OPEN ONE", 8);
+                canvas.text(0, kWaveY + 30, "ON FILES, OR RECORD", 8);
+            }
+            return;
+        }
+        wave_.draw(canvas, 0, kWaveY, ui::screen_width, kWaveH, 9);
+        // Outside the trim: a dark curtain.
+        int s = column_or_edge(edit_.start()), e = column_or_edge(edit_.end());
+        if (s > 0) canvas.rect(0, kWaveY, s, kWaveH, 1);
+        if (e < ui::screen_width) canvas.rect(e, kWaveY, ui::screen_width - e, kWaveH, 1);
+        wave_.mark(canvas, edit_.start(), 15);
+        if (edit_.end() < sample_.frames()) wave_.mark(canvas, edit_.end(), 15);
+        if (slices) {
+            for (int i = 0; i < edit_.markers(); i++) wave_.mark(canvas, edit_.marker(i), 12);
+            for (int i = 0; i < edit_.slices(); i++) {   // each slice's pad number at its top left, if it fits
+                uint32_t first, last;
+                edit_.slice(i, first, last);
+                int from = column_or_edge(first), to = column_or_edge(last);
+                Line n;
+                n.number(i + 1);
+                if (to - from >= 6 * n.length() + 3) {
+                    canvas.rect(from + 1, kWaveY, 6 * n.length() + 1, 9, 0);
+                    canvas.text(from + 2, kWaveY + 1, n, 12);
+                }
+            }
+            int c = wave_.column(cursor_);
+            if (c >= 0) for (int y = kWaveY; y < kWaveY + kWaveH; y += 3) canvas.rect(c, y, 1, 2, 15);
+        }
+        if (voice_on_) wave_.mark(canvas, playhead_, 13);
+        // Where the view is in the sample, along the bottom.
+        int x = int(uint64_t(wave_.first()) * ui::screen_width / sample_.frames());
+        int w = int(uint64_t(wave_.count()) * ui::screen_width / sample_.frames());
+        canvas.rect(x, kWaveY + kWaveH + 1, w < 1 ? 1 : w, 1, 6);
+    }
+    // The column of `frame`, or 0 / the width when it is before / after the view.
+    int column_or_edge(uint32_t frame) const {
+        if (frame < wave_.first()) return 0;
+        if (frame >= wave_.first() + wave_.count()) return ui::screen_width;
+        return wave_.column(frame);
+    }
+
+    void draw_trim(enaga::Canvas &canvas) {
+        draw_wave(canvas, false);
+        if (!ready()) return;
+        Line a("A START "), b("B END   "), len("LEN ");
+        add_time(a, edit_.start());
+        add_time(b, edit_.end());
+        add_time(len, edit_.end() - edit_.start());
+        len.add(" D ").add(kSaveFormats[save_format_].name);
+        canvas.text(0, 78, a, 10);
+        canvas.text(0, 88, b, 10);
+        canvas.text(0, 98, len, 10);
+        ui::hint_line(canvas, "C:ZOOM OK:PLAY", 1);
+        ui::hint_line(canvas, "F2:SAVE F3:NORMALISE");
+    }
+
+    // ---- SLICE ----
+
+    void slice_key(int key) {
+        if (!ready()) return;
+        switch (key) {
+        case ENAGA_KEY_OK: {
+            if (voice_on_) { silence(); return; }
+            uint32_t first, last;
+            edit_.slice(edit_.slice_at(cursor_), first, last);
+            play(first, last);
+            return;
+        }
+        case ENAGA_KEY_F2:
+            if (!edit_.add(cursor_)) notice_.show(edit_.markers() == chop::max_markers ? "16 SLICES AT MOST" : "NOT HERE");
+            return;
+        case ENAGA_KEY_F3: edit_.remove(edit_.nearest(cursor_)); return;
+        case ENAGA_KEY_F4: edit_.even(even_); return;
+        case ENAGA_KEY_F5: notice_.show(Line().number(edit_.detect(frames(), sensitivity_) + 1).add(" SLICES")); return;
+        case ENAGA_KEY_F6: edit_.clear(); return;
+        case ENAGA_KEY_F7: {
+            char name[ui::TextEntry::max_chars + 1];
+            stem(path_[0] ? base_of(path_) : "SAMPLE", name, sizeof name);
+            asking_ = kChopAs;
+            entry_.open("CHOP INTO /SAMPLES/", name);
+            return;
+        }
+        default: return;
+        }
+    }
+
+    void draw_slice(enaga::Canvas &canvas) {
+        draw_wave(canvas, true);
+        if (!ready()) return;
+        Line a("A ");
+        add_time(a, cursor_);
+        a.add("  SLICE ").number(edit_.slice_at(cursor_) + 1).add('/').number(edit_.slices());
+        canvas.text(0, 78, a, 10);
+        canvas.text(0, 88, Line("C EVEN ").number(even_).add("  D FIND ").number(sensitivity_), 10);
+        ui::hint_line(canvas, "F2:ADD F3:DEL F4:EVEN", 2);
+        ui::hint_line(canvas, "F5:FIND F6:CLR", 1);
+        ui::hint_line(canvas, "F7:CHOP B:ZOOM V:MOVE");
+    }
+
+    // ---- FILES ----
+
+    void files_key(int key, bool down) {
+        if (down && key == ENAGA_KEY_F2 && under_cursor(target_)) {
+            char name[ui::TextEntry::max_chars + 1];
+            stem(base_of(target_), name, sizeof name);
+            asking_ = kRename;
+            entry_.open("RENAME", name);
+            return;
+        }
+        if (down && key == ENAGA_KEY_F3) return move_key();
+        if (down && key == ENAGA_KEY_F4 && under_cursor(target_)) {
+            asking_ = kDelete;
+            dialog_.open(Line("DELETE\n").add(base_of(target_)).add('?'), "DELETE", "KEEP");
+            return;
+        }
+        if (browser_.key(key, down) == Action::chosen) {
+            open(browser_.path());
+            page_ = kTrim;
+        }
+    }
+
+    // F3 picks up what is under the cursor; F3 again puts it in the folder shown (or, in its own, leaves it).
+    void move_key() {
+        if (!moving_[0]) {
+            if (under_cursor(moving_)) notice_.show("F3 IN ITS NEW FOLDER");
+            return;
+        }
+        char folder[kPathBytes], to[kPathBytes];
+        folder_of(moving_, folder);
+        if (same(folder, browser_.folder())) { moving_[0] = 0; notice_.show("NOT MOVED"); return; }
+        join(to, browser_.folder(), base_of(moving_));
+        int32_t r = enaga::files::rename(moving_, to);
+        notice_.show(r == ENAGA_FILE_OK ? "MOVED" : enaga::files::error_name(r));
+        if (r == ENAGA_FILE_OK) { renamed(moving_, to); relist(); }
+        moving_[0] = 0;
+    }
+
+    bool under_cursor(char *out) const {
+        if (browser_.loading() || browser_.count() == 0) return false;
+        join(out, browser_.folder(), browser_.name(browser_.cursor()));
+        return true;
+    }
+    void relist() {
+        char folder[kPathBytes];
+        ui::detail::copy(folder, kPathBytes, browser_.folder());
+        browser_.open(folder, ".WAV");
+    }
+    // The open sample's path follows its file, or a folder it is in.
+    void renamed(const char *from, const char *to) {
+        if (!within(path_, from)) return;
+        char rest[kPathBytes];
+        ui::detail::copy(rest, kPathBytes, path_ + ui::detail::length(from));
+        ui::detail::copy(path_, kPathBytes, to);
+        append(path_, rest);
+    }
+
+    void draw_files(enaga::Canvas &canvas) {
+        browser_.draw(canvas, ui::body_top, ui::body_bottom - 10);
+        if (moving_[0]) {
+            ui::hint_line(canvas, Line("MOVING ").add(base_of(moving_)), 1);
+            ui::hint_line(canvas, "F3: PUT IT HERE");
+        } else {
+            ui::hint_line(canvas, "OK:OPEN F2:NAME", 1);
+            ui::hint_line(canvas, "F3:MOVE F4:DELETE");
+        }
+    }
+
+    // ---- names and questions ----
+
+    void named() {
+        const char *text = entry_.text();
+        Asking asked = asking_;
+        asking_ = kNothing;
+        if (!text[0]) return;
+        enaga::files::Info info;
+        if (asked == kSaveAs) {
+            char folder[kPathBytes];
+            if (path_[0]) folder_of(path_, folder); else ui::detail::copy(folder, kPathBytes, "/SAMPLES");
+            if (!writable(folder)) ui::detail::copy(folder, kPathBytes, "/SAMPLES");
+            join(target_, folder, text);
+            append(target_, ".WAV");
+            if (enaga::files::info(target_, info) == ENAGA_FILE_OK) {
+                asking_ = kReplaceSave;
+                dialog_.open(Line("REPLACE\n").add(base_of(target_)).add('?'));
+                return;
+            }
+            save();
+        }
+        if (asked == kChopAs) {
+            join(target_, "/SAMPLES", text);
+            if (enaga::files::info(target_, info) == ENAGA_FILE_OK) {
+                asking_ = kReplaceChop;
+                dialog_.open(Line("/SAMPLES/").add(text).add("\nIS THERE: REPLACE\nITS SLICES?"));
+                return;
+            }
+            chop_slices();
+        }
+        if (asked == kRename) {
+            char folder[kPathBytes], to[kPathBytes];
+            folder_of(target_, folder);
+            join(to, folder, text);
+            const char *base = base_of(target_);
+            int dot = -1;
+            for (int i = 0; base[i]; i++) if (base[i] == '.') dot = i;
+            if (dot > 0) append(to, base + dot);         // the extension stays
+            int32_t r = enaga::files::rename(target_, to);
+            notice_.show(r == ENAGA_FILE_OK ? "RENAMED" : enaga::files::error_name(r));
+            if (r == ENAGA_FILE_OK) { renamed(target_, to); relist(); }
+        }
+    }
+
+    void answered() {
+        if (asking_ == kReplaceSave) save();
+        if (asking_ == kReplaceChop) chop_slices();
+        if (asking_ == kDelete) {
+            int32_t r = enaga::files::remove(target_);
+            notice_.show(r == ENAGA_FILE_OK ? "DELETED" : enaga::files::error_name(r));
+            if (r == ENAGA_FILE_OK) {
+                if (same(path_, target_)) path_[0] = 0;  // still in memory, with no file
+                relist();
+            }
+        }
+    }
+
+    bool writable(const char *folder) const {
+        return within(folder, "/SAMPLES") || within(folder, "/RECORD") || within(folder, enaga::files::data_folder());
+    }
+
+    // The trim to a temporary file beside the target; saved() puts it in the target's place and opens it.
+    void save() {
+        char folder[kPathBytes];
+        folder_of(target_, folder);
+        join(temporary_, folder, "CHOP.TMP");
+        enaga::files::remove(temporary_);
+        saving_ = kSaveAs;
+        saver_.add(temporary_, frames(), edit_.start(), edit_.end(), kSaveFormats[save_format_].format);
+        saver_.start();
+    }
+
+    void chop_slices() {
+        int32_t r = enaga::files::make_folder(target_);
+        if (r < 0) { notice_.show(enaga::files::error_name(r)); return; }
+        const char *name = base_of(target_);
+        for (int i = 0; i < edit_.slices(); i++) {
+            uint32_t first, last;
+            edit_.slice(i, first, last);
+            char path[kPathBytes];
+            join(path, target_, name);
+            Line n("-");
+            n.number(i + 1, 2, '0').add(".WAV");
+            append(path, n);
+            saver_.add(path, frames(), first, last, kSaveFormats[save_format_].format);
+        }
+        saving_ = kChopAs;
+        chopped_ = edit_.slices();
+        saver_.start();
+    }
+
+    void saved() {
+        int32_t r = saver_.result();
+        if (r != ENAGA_FILE_OK) { notice_.show(enaga::files::error_name(r)); return; }
+        if (saving_ == kChopAs) {
+            notice_.show(Line().number(chopped_).add(" FILES SAVED"));
+            relist();
+            return;
+        }
+        enaga::files::remove(target_);
+        r = enaga::files::rename(temporary_, target_);
+        notice_.show(r == ENAGA_FILE_OK ? "SAVED" : enaga::files::error_name(r));
+        if (r == ENAGA_FILE_OK) { open(target_); relist(); }
+    }
+
+    // ---- state ----
+
+    // The sample, its trim and slices, and how they are shown.
+    enaga::dsp::Sample sample_;
+    enaga::wav::Loader loader_;
+    chop::Edit edit_;
+    chop::Saver saver_;
+    ui::Waveform wave_;
+    char path_[kPathBytes] = {}, open_next_[kPathBytes] = {};
+    uint32_t cursor_ = 0, focus_ = 0;
+    int even_ = 8, sensitivity_ = 5, save_format_ = 1, chopped_ = 0;
+    int page_ = kRec;
+
+    // The card.
+    ui::FileBrowser browser_;
+    ui::TextEntry entry_;
+    ui::Dialog dialog_;
+    ui::Notice notice_;
+    Asking asking_ = kNothing, saving_ = kNothing;
+    char target_[kPathBytes] = {}, temporary_[kPathBytes] = {}, moving_[kPathBytes] = {};
+
+    // Recording.
+    enaga::wav::Writer take_;
+    uint8_t *ring_ = nullptr;
+    char take_path_[kPathBytes] = {};
+    uint32_t take_number_ = 1;
+    int rec_format_ = 1;
+    int threshold_ = kTriggerOff;
+    float trigger_ = 0.0f;
+    float preroll_[2 * kPreroll] = {};                 // audio's own
+    uint32_t preroll_at_ = 0;
+
+    // Written by the main context, read by audio.
+    volatile State state_ = kIdle;
+    volatile uint32_t monitor_ = 0, preroll_frames_ = 0;
+    volatile uint32_t play_first_ = 0, play_last_ = 0, asked_ = 0;
+    // Written by audio, read by the main context.
+    volatile uint32_t heard_ = 0, playhead_ = 0;
+    volatile bool voice_on_ = false;
+    volatile float block_peak_[2] = {0.0f, 0.0f};
+    enaga::dsp::SamplePlayer voice_;                   // audio's own
+    // Main context only.
+    float level_[2] = {}, hold_[2] = {};
+    uint32_t hold_since_[2] = {};
+};
+
+ENAGA_APP(Chop)

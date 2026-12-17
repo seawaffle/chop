@@ -1,0 +1,12 @@
+{
+  "enaga": "1.0.0",
+  "apps": [
+    {
+      "folder": "CHOP",
+      "name": "Chop",
+      "kind": "tool",
+      "summary": "Records takes, trims and slices them, chops the slices into files, and tidies the card's samples.",
+      "description": "Record a take from the input (with a trigger level and a little pre-roll), or open any WAV on the card. Trim its start and end, normalise it and save it in 16-bit, 24-bit, float or mono. Slice it evenly, at its transients or by hand, play the slices from the pads, and chop them into a folder of numbered files in /SAMPLES. On the files page, rename, move and delete samples anywhere the card allows."
+    }
+  ]
+}
