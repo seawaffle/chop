@@ -579,7 +579,7 @@ private:
             return;
         }
         case ENAGA_KEY_F2:
-            if (!edit_.add(cursor_)) notice_.show(edit_.markers() == chop::max_markers ? "16 SLICES AT MOST" : "NOT HERE");
+            if (!edit_.add(cursor_)) notice_.show(edit_.markers() == chop::max_markers ? "15 SLICES AT MOST" : "NOT HERE");
             return;
         case ENAGA_KEY_F3: edit_.remove(edit_.nearest(cursor_)); return;
         case ENAGA_KEY_F4: edit_.even(even_); return;

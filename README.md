@@ -49,7 +49,7 @@ elsewhere shows DENIED.
 ## Limits
 
 - The sample is kept in memory as 32-bit float, so a long file may show NO MEMORY.
-- There are 16 slices at most, one for each pad.
+- There are 15 slices at most, one for each pad.
 - Names are up to 16 characters: A to Z, 0 to 9, space and `- + . # !`.
 - Browsing the whole card (LEFT up past `/SAMPLES`, RIGHT into folders) needs an Enaga SDK newer than 1.0.0. Built
   with 1.0.0, the browser stays inside `/SAMPLES`.

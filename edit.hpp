@@ -5,7 +5,7 @@
 
 namespace chop {
 
-constexpr int max_slices = 16;               // one a pad
+constexpr int max_slices = 15;               // one a pad: the unit has 15
 constexpr int max_markers = max_slices - 1;  // the boundaries between slices; the first slice starts at the trim's start
 
 struct Frames {
