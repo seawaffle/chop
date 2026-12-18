@@ -43,6 +43,7 @@ constexpr uint32_t kPreroll = 2048;            // frames kept from before the tr
 constexpr int kTriggerOff = -51;               // dB: below the meters' -48 dB floor
 constexpr int kPathBytes = 256;
 constexpr int kWaveY = 13, kWaveH = 60;
+constexpr int kPads = 15;                       // the slices the pads play at a time: a bank (the octave keys move it)
 
 enum Page { kRec, kTrim, kProcess, kSlice, kFiles, kPages };
 const char *const kPageNames[kPages] = {"REC", "TRIM", "PROCESS", "SLICE", "FILES"};
@@ -133,6 +134,12 @@ public:
             if (cursor_ < edit_.start() || cursor_ >= edit_.end()) cursor_ = edit_.start();   // the trim moved
             return;
         }
+        if (down && (key == ENAGA_KEY_OCTAVE_LEFT || key == ENAGA_KEY_OCTAVE_RIGHT) && ready()) {
+            bank_ = clamp(bank() + (key == ENAGA_KEY_OCTAVE_RIGHT ? 1 : -1), 0, last_bank());
+            int first = bank_ * kPads + 1, last = first + kPads - 1;
+            notice_.show(Line("PADS ").number(first).add('-').number(last < edit_.slices() ? last : edit_.slices()));
+            return;
+        }
         if (page_ == kFiles) return files_key(key, down);
         if (!down) return;
         if (page_ == kRec) rec_key(key);
@@ -181,9 +188,10 @@ public:
     }
 
     void on_pad_press(int pad, int) override {
-        if (!ready() || pad >= edit_.slices()) return;
+        int slice = bank() * kPads + pad;
+        if (!ready() || slice >= edit_.slices()) return;
         uint32_t first, last;
-        edit_.slice(pad, first, last);
+        edit_.slice(slice, first, last);
         if (page_ == kSlice) { cursor_ = first; follow(cursor_); }
         play(first, last);
     }
@@ -191,6 +199,7 @@ public:
     // ---- the main loop ----
 
     void update(uint32_t ms) override {
+        bank_ = bank();                                   // fewer slices now: the pads' bank goes with them
         for (int c = 0; c < 2; c++) {                     // each block's peak, held for a second as a mark
             float level = block_peak_[c];
             level_[c] = level;
@@ -452,7 +461,8 @@ private:
         if (edit_.end() < sample_.frames()) wave_.mark(canvas, edit_.end(), 15);
         if (slices) {
             for (int i = 0; i < edit_.markers(); i++) wave_.mark(canvas, edit_.marker(i), 12);
-            for (int i = 0; i < edit_.slices(); i++) {   // each slice's pad number at its top left, if it fits
+            for (int i = 0; i < edit_.slices(); i++) {   // each slice's number at its top left, if it fits; bright
+                                                         // where the pads play now (bank()), dim in other banks
                 uint32_t first, last;
                 edit_.slice(i, first, last);
                 int from = column_or_edge(first), to = column_or_edge(last);
@@ -460,7 +470,7 @@ private:
                 n.number(i + 1);
                 if (to - from >= 6 * n.length() + 3) {
                     canvas.rect(from + 1, kWaveY, 6 * n.length() + 1, 9, 0);
-                    canvas.text(from + 2, kWaveY + 1, n, 12);
+                    canvas.text(from + 2, kWaveY + 1, n, i / kPads == bank() ? 15 : 6);
                 }
             }
             int c = wave_.column(cursor_);
@@ -579,7 +589,7 @@ private:
             return;
         }
         case ENAGA_KEY_F2:
-            if (!edit_.add(cursor_)) notice_.show(edit_.markers() == chop::max_markers ? "15 SLICES AT MOST" : "NOT HERE");
+            if (!edit_.add(cursor_)) notice_.show(edit_.markers() == chop::max_markers ? "99 SLICES AT MOST" : "NOT HERE");
             return;
         case ENAGA_KEY_F3: edit_.remove(edit_.nearest(cursor_)); return;
         case ENAGA_KEY_F4: edit_.even(even_); return;
@@ -601,7 +611,8 @@ private:
         if (!ready()) return;
         Line a("A ");
         add_time(a, cursor_);
-        a.add("  SLICE ").number(edit_.slice_at(cursor_) + 1).add('/').number(edit_.slices());
+        a.add("  ").number(edit_.slice_at(cursor_) + 1).add('/').number(edit_.slices());
+        if (last_bank() > 0) a.add(" P").number(bank() + 1);
         canvas.text(0, 78, a, 10);
         canvas.text(0, 88, Line("C EVEN ").number(even_).add("  D FIND ").number(sensitivity_), 10);
         ui::hint_line(canvas, "F2:ADD F3:DEL F4:EVEN", 2);
@@ -793,6 +804,9 @@ private:
     char path_[kPathBytes] = {}, open_next_[kPathBytes] = {};
     uint32_t cursor_ = 0, focus_ = 0;
     int even_ = 8, sensitivity_ = 5, chopped_ = 0;
+    int bank_ = 0;                                // the pads' bank as chosen; bank() as there are slices now
+    int last_bank() const { return (edit_.slices() - 1) / kPads; }
+    int bank() const { return bank_ < last_bank() ? bank_ : last_bank(); }
     int gain_ = 0, rate_ = 0, bits_ = 2, channels_ = chop::stereo;   // PROCESS's knobs (gain in half dB)
     float peak_ = 0.0f;
     bool peak_known_ = false;

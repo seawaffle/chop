@@ -38,8 +38,8 @@ void markers(Checks &c) {
     e.reset(1600);
     e.even(4);
     c.check("even", e.markers() == 3 && e.marker(0) == 400 && e.marker(1) == 800 && e.marker(2) == 1200);
-    e.even(40);
-    c.check("even at most a slice a pad", e.slices() == chop::max_slices);
+    e.even(200);
+    c.check("even at most max_slices", e.slices() == chop::max_slices);
     e.even(1);
     c.check("one slice", e.markers() == 0);
 }
@@ -79,12 +79,14 @@ void transients(Checks &c) {
     // More than fit: the strongest kept.
     std::vector<size_t> many;
     std::vector<float> heights;
-    for (int i = 0; i < 24; i++) { many.push_back(4800 + 9600 * size_t(i)); heights.push_back(i == 23 ? 0.9f : 0.2f + 0.01f * float(i)); }
-    auto lots = hits(48000 * 6, many, heights, 1);
-    chop::Frames l{lots.data(), uint32_t(48000 * 6), 1};
+    const int n = chop::max_markers + 9;
+    for (int i = 0; i < n; i++) { many.push_back(4800 + 9600 * size_t(i)); heights.push_back(i == n - 1 ? 0.9f : 0.2f + 0.005f * float(i)); }
+    const size_t length = 9600 * size_t(n + 1);
+    auto lots = hits(length, many, heights, 1);
+    chop::Frames l{lots.data(), uint32_t(length), 1};
     e.reset(l.count);
     c.check("full", e.detect(l, 10) == chop::max_markers);
-    c.check("the loudest is one", e.marker(chop::max_markers - 1) <= many[23] && many[23] - e.marker(chop::max_markers - 1) < 256);
+    c.check("the loudest is one", e.marker(chop::max_markers - 1) <= many[n - 1] && many[n - 1] - e.marker(chop::max_markers - 1) < 256);
 
     chop::Frames silent{quiet.data(), 1000, 1};
     e.reset(1000);

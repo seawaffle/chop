@@ -5,7 +5,7 @@
 
 namespace chop {
 
-constexpr int max_slices = 15;               // one a pad: the unit has 15
+constexpr int max_slices = 99;               // the pads play 15 at a time (the octave keys page them); -01 to -99 when chopped
 constexpr int max_markers = max_slices - 1;  // the boundaries between slices; the first slice starts at the trim's start
 
 struct Frames {

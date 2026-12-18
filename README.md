@@ -15,7 +15,9 @@ The selection buttons move between the five pages. Each page lists its keys alon
 | **SLICE** | A cursor, B zoom, C how many even slices, D how readily transients count (1 to 10); VALUE moves the marker nearest the cursor | OK plays the slice at the cursor; F2 adds a marker there; F3 removes the nearest one; F4 slices evenly; F5 slices at the transients; F6 clears the markers; F7 chops |
 | **FILES** | VALUE moves the cursor | OK opens a WAV or goes into a folder; LEFT goes up, RIGHT goes in; F2 renames; F3 moves (press F3 again in the new folder); F4 deletes |
 
-The pads play the slices, pad 1 the first. On SLICE, pressing a pad also moves the cursor to that slice.
+The pads play the slices, pad 1 the first. With more than 15 slices, the octave keys move the pads to the next 15
+and back: on SLICE, `P2` means pad 1 plays slice 16. The slices the pads play have bright numbers. On SLICE, pressing
+a pad also moves the cursor to that slice.
 
 ## Recording
 
@@ -49,7 +51,7 @@ elsewhere shows DENIED.
 ## Limits
 
 - The sample is kept in memory as 32-bit float, so a long file may show NO MEMORY.
-- There are 15 slices at most, one for each pad.
+- There are 99 slices at most, played 15 at a time from the pads.
 - Names are up to 16 characters: A to Z, 0 to 9, space and `- + . # !`.
 - Browsing the whole card (LEFT up past `/SAMPLES`, RIGHT into folders) needs an Enaga SDK newer than 1.0.0. Built
   with 1.0.0, the browser stays inside `/SAMPLES`.
