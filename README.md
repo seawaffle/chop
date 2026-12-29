@@ -53,8 +53,7 @@ elsewhere shows DENIED.
 - The sample is kept in memory as 32-bit float, so a long file may show NO MEMORY.
 - There are 99 slices at most, played 15 at a time from the pads.
 - Names are up to 16 characters: A to Z, 0 to 9, space and `- + . # !`.
-- Browsing the whole card (LEFT up past `/SAMPLES`, RIGHT into folders) needs an Enaga SDK newer than 1.0.0. Built
-  with 1.0.0, the browser stays inside `/SAMPLES`.
+- Needs Enaga 1.1.0 or later, for browsing the whole card (LEFT up past `/SAMPLES`, RIGHT into folders).
 
 ## Building
 
